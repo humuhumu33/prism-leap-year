@@ -7,7 +7,9 @@
 //   node bootstrap/frame-sync.mjs --check          verify the frame files against frame.lock (the gate; no network)
 //   node bootstrap/frame-sync.mjs --pin <commit>   take the frame from UOR-Foundation/template at <commit>:
 //                                                  read its frame.lock, fetch every file it lists, refuse any
-//                                                  whose bytes differ from that lock, write them, record the pin
+//                                                  whose bytes differ from that lock, write them, record the pin.
+//                                                  The files a frame has are the target's: its frame-sync.mjs,
+//                                                  matched to its lock, names them, so a newer frame may add one
 //   node bootstrap/frame-sync.mjs --lock           UOR-Foundation/template only (by GITHUB_REPOSITORY or the
 //                                                  origin remote): rewrite frame.lock from the files on disk
 //
@@ -25,9 +27,15 @@ const root = new URL("../", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, 
 const lockPath = join(root, "frame.lock");
 const TEMPLATE = "UOR-Foundation/template";
 const SPEC = "prism/frame-lock/1";
+// Where --pin reads the template. PRISM_TEMPLATE_RAW names another host that
+// serves the same tree, for a test or a mirror; every file is still matched
+// to the lock it serves, and the pin records where it came from.
+const RAW = (process.env.PRISM_TEMPLATE_RAW ?? `https://raw.githubusercontent.com/${TEMPLATE}`).replace(/\/$/, "");
 
 // Every file of the frame. A lock must list exactly these, so dropping one
-// from the lock cannot take it out of the gate.
+// from the lock cannot take it out of the gate. The frame's panels (frame/)
+// and the Prism id it signs in with (identity/) are the frame too: an app
+// takes them from the template by the same pin and edits none of them.
 const FRAME = [
   "bootstrap/frame-sync.mjs",
   "bootstrap/icons.py",
@@ -36,6 +44,42 @@ const FRAME = [
   "bootstrap/precache.mjs",
   "bootstrap/register.mjs",
   "bootstrap/screens.mjs",
+  "bootstrap/weight.mjs",
+  "bootstrap/worker-runtime.mjs",
+  "frame/backdrops/0wFwSZn6I-I-thumb.jpg",
+  "frame/backdrops/0wFwSZn6I-I.jpg",
+  "frame/backdrops/9wH624ALFQA-thumb.jpg",
+  "frame/backdrops/9wH624ALFQA.jpg",
+  "frame/backdrops/E0AHdsENmDg-thumb.jpg",
+  "frame/backdrops/E0AHdsENmDg.jpg",
+  "frame/backdrops/Q1p7bh3SHj8-thumb.jpg",
+  "frame/backdrops/Q1p7bh3SHj8.jpg",
+  "frame/backdrops/RF4p4rTM-2s-thumb.jpg",
+  "frame/backdrops/RF4p4rTM-2s.jpg",
+  "frame/backdrops/cZgVpseeazg-thumb.jpg",
+  "frame/backdrops/cZgVpseeazg.jpg",
+  "frame/backdrops/oMcTmNHclZI-thumb.jpg",
+  "frame/backdrops/oMcTmNHclZI.jpg",
+  "frame/backdrops/qtRF_RxCAo0-thumb.jpg",
+  "frame/backdrops/qtRF_RxCAo0.jpg",
+  "frame/backdrops/t7EL2iG3jMc-thumb.jpg",
+  "frame/backdrops/t7EL2iG3jMc.jpg",
+  "frame/frame.css",
+  "frame/frame.mjs",
+  "frame/panels.css",
+  "frame/panels.mjs",
+  "frame/publish.mjs",
+  "frame/unsplash/.gitignore",
+  "frame/unsplash/README.md",
+  "frame/unsplash/worker.mjs",
+  "frame/unsplash/wrangler.toml",
+  "identity/PROTOCOL.md",
+  "identity/README.md",
+  "identity/dev.mjs",
+  "identity/prism-id.mjs",
+  "identity/stitch-sync.mjs",
+  "identity/stitch.lock",
+  "identity/test.mjs",
   "lighthouserc.json",
   "site/app.mjs",
   "site/guest-worker.mjs",
@@ -88,15 +132,47 @@ async function check(lock) {
 }
 
 async function fetchAt(commit, path) {
-  const url = `https://raw.githubusercontent.com/${TEMPLATE}/${commit}/${path}`;
+  const url = `${RAW}/${commit}/${path}`;
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
   return new Uint8Array(await response.arrayBuffer());
 }
 
+// The files of a frame, as its frame-sync.mjs names them: read as text from
+// the FRAME list, never run.
+function frameOf(source) {
+  const list = source.match(/^const FRAME = \[([\s\S]*?)\];/m)?.[1];
+  return list ? [...list.matchAll(/"([^"]+)"/g)].map((m) => m[1]) : null;
+}
+// A frame file is a page file, a page gate, a frame panel or the Prism id:
+// under bootstrap/, site/, frame/ or identity/, or lighthouserc.json, and
+// never outside the repository.
+const framePath = (path) => /^(?:(?:bootstrap|site|frame|identity)\/[\w.-]+(?:\/[\w.-]+)*|lighthouserc\.json)$/.test(path) && !path.split("/").includes("..");
+
+// The target is judged by its own frame, not this one: a newer template may
+// add a frame file this script has never heard of. Its frame-sync.mjs must be
+// in its lock and match it byte for byte; the FRAME list in those bytes is the
+// list the lock must name exactly, as --check holds a lock to this one's.
+async function frameAt(commit, theirs) {
+  if (theirs.spec !== SPEC) throw new Error(`frame.lock at ${commit} is not a ${SPEC} lock`);
+  const self = (theirs.files ?? []).find((file) => file.path === "bootstrap/frame-sync.mjs");
+  if (!self) throw new Error(`frame.lock at ${commit} does not list bootstrap/frame-sync.mjs, so it names no frame`);
+  const script = await fetchAt(commit, self.path);
+  if (sha256(script) !== self.sha256) throw new Error(`bootstrap/frame-sync.mjs at ${commit} is ${sha256(script)}, its frame.lock says ${self.sha256}`);
+  const frame = frameOf(new TextDecoder().decode(script));
+  if (!frame?.includes("bootstrap/frame-sync.mjs")) throw new Error(`bootstrap/frame-sync.mjs at ${commit} names no frame`);
+  const bad = frame.filter((path) => !framePath(path));
+  if (bad.length) throw new Error(`the frame at ${commit} names files outside the page: ${bad.join(", ")}`);
+  const paths = theirs.files.map((file) => file.path).sort();
+  if (paths.join("\n") !== [...frame].sort().join("\n")) {
+    throw new Error(`frame.lock at ${commit} lists ${paths.join(", ")}, but its frame is ${frame.join(", ")}`);
+  }
+  return frame;
+}
+
 async function pin(commit) {
   const theirs = JSON.parse(new TextDecoder().decode(await fetchAt(commit, "frame.lock")));
-  if (!listed(theirs)) throw new Error(`frame.lock at ${commit} is not a ${SPEC} lock of this frame`);
+  const frame = await frameAt(commit, theirs);
   const files = [];
   for (const file of theirs.files) {
     const bytes = await fetchAt(commit, file.path);
@@ -110,9 +186,14 @@ async function pin(commit) {
     await writeFile(join(root, file.path), file.bytes);
     console.log(`frame-sync: ${file.path} from ${TEMPLATE}@${commit.slice(0, 12)}`);
   }
+  // A file this frame had and the target's does not stays on disk, out of the
+  // gate; say so, so it can be removed.
+  for (const path of FRAME.filter((path) => !frame.includes(path))) {
+    console.log(`frame-sync: ${path} is no longer part of the frame at ${commit.slice(0, 12)}; it is left in place, unchecked`);
+  }
   const lock = {
     spec: SPEC,
-    source: { repository: TEMPLATE, commit, raw: `https://raw.githubusercontent.com/${TEMPLATE}/${commit}/` },
+    source: { repository: TEMPLATE, commit, raw: `${RAW}/${commit}/` },
     files: files.map(({ path, sha256: hash }) => ({ path, sha256: hash })),
   };
   await writeFile(lockPath, JSON.stringify(lock, null, 2) + "\n");

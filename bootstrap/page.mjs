@@ -11,8 +11,10 @@ import { access, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_REGISTRY } from "./register.mjs";
+import { prepareWorkerRuntime } from "./worker-runtime.mjs";
 
 const site = process.argv[2] ?? "site";
+await prepareWorkerRuntime(site, fileURLToPath(new URL("../try/vendor", import.meta.url)));
 const read = (path) => readFile(join(site, path), "utf8");
 
 const escape = (text) =>
@@ -93,7 +95,7 @@ for (const icon of ["icon-192.png", "icon-512.png", "maskable-512.png", "apple-t
 const live = new URL(meta.live);
 // Holo Search: the top bar's home, and where its address bar resolves a name,
 // a hash or a link, fetches the app and verifies it before opening it.
-const holoSearch = new URL("https://humuhumu33.github.io/holo-search/");
+const holoSearch = new URL("https://uor-foundation.github.io/holo-search/");
 // The Prism registry: the canonical kappa registry, whose index lists every
 // Prism app by its self-verifying address, with its stars.
 const prismRegistry = new URL(`https://${DEFAULT_REGISTRY}/`);
@@ -102,10 +104,6 @@ const prismRegistry = new URL(`https://${DEFAULT_REGISTRY}/`);
 // a frame change reaches this app without rebuilding it. app.json may name
 // another frame host, for a test or a mirror.
 const frameHost = new URL(meta.frame ?? "https://uor-foundation.github.io/template/frame/");
-// Prism accounts: the sign-in page the frame's account panel shows. The
-// page's policy frames that one origin and no other. app.json may name
-// another, for a test.
-const accounts = new URL(meta.accounts ?? "https://id.uor.foundation/");
 const shareUrl = live.href;
 
 // The one speculation rule: the frame marks the pages a visitor is about to
@@ -119,23 +117,26 @@ const speculationRules = JSON.stringify({
 // with the page's, so the frame does not wait for a TLS handshake.
 const frameConnect = frameHost.origin !== live.origin ? `<link rel="preconnect" href="${escape(frameHost.origin)}" crossorigin />` : "";
 
-// The frame's Unsplash worker, which this page's connect-src must name for
-// the theme panel's search: read from the live frame at build, after its
-// SHA-256 is checked as the browser checks it. The frame itself is not
-// written into the page: the page's own stand-in (prism-page.css) shows,
-// drawn as the bar, until the module arrives, which keeps the first load
-// inside the Lighthouse budget.
-async function frameUnsplash() {
+// The origins this page's connect-src must name for the frame: its Unsplash
+// worker, for the theme panel's search, and stitch's relay (with its
+// WebSocket origin), where a visitor's Prism id devices meet. Both are read
+// from the live frame at build, after its SHA-256 is checked as the browser
+// checks it. The frame itself is not written into the page: the page's own
+// stand-in (prism-page.css) shows, drawn as the bar, until the module
+// arrives, which keeps the first load inside the Lighthouse budget.
+async function frameAllowed() {
   try {
     const pointer = await (await fetch(new URL("current.json", frameHost), { cache: "no-store" })).json();
     if (!/^[0-9a-f]{64}$/.test(pointer.sha256 ?? "")) throw new Error("the frame pointer names no sha256");
     const bytes = Buffer.from(await (await fetch(new URL(pointer.module, frameHost))).arrayBuffer());
     if (hex(bytes) !== pointer.sha256) throw new Error(`the frame is ${hex(bytes)}, its pointer says ${pointer.sha256}`);
     const frame = await import(`data:text/javascript;base64,${bytes.toString("base64")}`);
-    return /^https:\/\/[a-z0-9.-]+$/.test(frame.UNSPLASH_ORIGIN ?? "") ? frame.UNSPLASH_ORIGIN : "";
+    const origin = (value) => (/^https:\/\/[a-z0-9.-]+$/.test(value ?? "") ? value : "");
+    const relay = origin(/^https:\/\/[a-z0-9.-]+/.exec(frame.PRISM_RELAY ?? "")?.[0]);
+    return { unsplash: origin(frame.UNSPLASH_ORIGIN), relay: relay ? `${relay} ${relay.replace(/^https:/, "wss:")}` : "" };
   } catch (error) {
-    console.warn(`page: the frame could not be read at build (${error.message}); no Unsplash origin in connect-src`);
-    return "";
+    console.warn(`page: the frame could not be read at build (${error.message}); no Unsplash or relay origin in connect-src`);
+    return { unsplash: "", relay: "" };
   }
 }
 // The repository's GitHub stars at build, so the bar shows them from its
@@ -164,7 +165,7 @@ async function githubStars() {
   }
 }
 const stars = await githubStars();
-const unsplashOrigin = await frameUnsplash();
+const frameOrigins = await frameAllowed();
 
 // ---------------------------------------------------------------------------
 // The workspace and the spec, rendered here so the page says everything
@@ -195,6 +196,13 @@ try {
 }
 const model = holo?.model?.application ?? {};
 const prov = holo?.provenance?.model ?? {};
+// Prism IDE, where this app's own model opens to be audited and edited: one
+// static page that is given an app by its address. The frame shows "Open in
+// IDE" only when the site carries the model, which the build writes with
+// `prism-code publish-model` before this runs (model/project.json, and
+// app.holo.json naming the holo and the model). app.json may name another
+// IDE host, for a mirror.
+const ideUrl = await access(join(site, "model", "project.json")).then(() => `${new URL(meta.ide ?? "https://uor-foundation.github.io/prismpm/audit/").href}?app=${encodeURIComponent(live.href)}`, () => null);
 const evidence = holo?.evidence ?? {};
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 // As app.mjs shows bytes: text when it is plain UTF-8, hex otherwise.
@@ -430,9 +438,8 @@ const fill = {
   HOLO_SEARCH_ORIGIN: holoSearch.origin,
   REGISTRY_ORIGIN: prismRegistry.origin,
   FRAME_ORIGIN: frameHost.origin,
-  ACCOUNTS: escape(accounts.href),
-  ACCOUNTS_ORIGIN: accounts.origin,
-  UNSPLASH_ORIGIN: unsplashOrigin,
+  UNSPLASH_ORIGIN: frameOrigins.unsplash,
+  PRISM_RELAY_ORIGINS: frameOrigins.relay,
   OG_IMAGE: escape(new URL("og.png", live).href),
   OG_ALT: escape(`${meta.name}: ${meta.purpose}`),
   NAME: escape(meta.name),
@@ -466,7 +473,7 @@ for (const [key, value] of Object.entries(fill)) {
   const open = html.indexOf('<prism-frame id="frame"');
   const close = html.indexOf(">", open) + 1;
   if (open < 0 || close <= open) throw new Error("page.template.html has no <prism-frame id=\"frame\">");
-  const more = stars === null ? "" : ` stars="${stars}"`;
+  const more = (stars === null ? "" : ` stars="${stars}"`) + (ideUrl === null ? "" : ` ide="${escape(ideUrl)}"`);
   html = `${html.slice(0, close - 1)}${more}>${html.slice(close)}`;
 }
 const left = html.match(/\{\{[A-Z_]+\}\}/g);
